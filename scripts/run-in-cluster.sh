@@ -21,19 +21,19 @@ helm_args=(
 run_dir="${ROOT_DIR}/results/${run_id}"
 mkdir -p "${run_dir}"
 
-# Run metadata (M2/auditability): every resolved variable that defines the
-# run, plus the cluster context. The report reads thresholds from here so
-# the PASS/FAIL gate is the same one the profiles declared.
+# Run metadata (auditability): every resolved variable that defines the
+# run, plus the cluster context and the per-agent exit codes.
 {
   echo "{"
   echo "  \"run_id\": \"${run_id}\","
   echo "  \"profile\": \"${PROFILE:-<none, .env only>}\","
   echo "  \"timestamp_utc\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\","
-  for v in AGENTS RATE DURATION WARMUP PRE_ALLOCATED_VUS MAX_VUS P95_MS SUCCESS_RATE \
+  for v in AGENTS RATE DURATION WARMUP PRE_ALLOCATED_VUS MAX_VUS \
            CLIENT_ID CLIENT_AUTH_METHOD SUBJECT_ISSUER SUBJECT_AUDIENCE SUBJECT_USER_COUNT \
            SUBJECT_TOKEN_LIFETIME PER_AGENT_CLIENTS NAMESPACE PF_RELEASE LOADTEST_RELEASE; do
     [[ -n "${!v:-}" ]] && printf '  "%s": "%s",\n' "${v}" "${!v}"
   done
+  echo "  \"artifact_schema_version\": 2,"
   echo "  \"k6_image\": \"$(helm -n "${NAMESPACE}" get values "${LOADTEST_RELEASE}" -a 2>/dev/null | grep -oE 'repository: .*|tag: .*' | tr -d ' ' | paste -sd':' - | head -1 || echo unknown)\","
   echo "  \"nodes\": ["
   kubectl get nodes -o json 2>/dev/null | python3 -c "
@@ -58,37 +58,55 @@ helm uninstall "${LOADTEST_RELEASE}" --namespace "${NAMESPACE}" >/dev/null 2>&1 
 helm install "${LOADTEST_RELEASE}" "${ROOT_DIR}/helm/loadtest" "${helm_args[@]}"
 
 job_name="${LOADTEST_RELEASE}-${run_id}"
-echo "Following ${job_name}; the command exits non-zero if k6 thresholds fail."
+echo "Following ${job_name}."
 kubectl -n "${NAMESPACE}" wait --for=condition=Ready pod \
   -l "job-name=${job_name}" --timeout=5m
 
+# In-run sampler: while the agents drive load, sample kubectl top every 15 s
+# into usage-during-run.txt (engine pods + generators). This is the CPU/memory
+# evidence the report consumes; it exists only while this loop runs.
+(
+  while kubectl -n "${NAMESPACE}" get pod -l "job-name=${job_name}" >/dev/null 2>&1; do
+    ts="$(date -u +%H:%M:%S)"
+    engines="$(kubectl -n "${NAMESPACE}" top pods -l "app.kubernetes.io/instance=${PF_RELEASE},app.kubernetes.io/name=pingfederate-engine" --no-headers 2>/dev/null | awk -v ts="$ts" '{print "engines: " ts " " $0}')"
+    agents="$(kubectl -n "${NAMESPACE}" top pods -l "job-name=${job_name}" --no-headers 2>/dev/null | awk -v ts="$ts" '{print "agents: " ts " " $0}')"
+    [[ -n "${engines}${agents}" ]] && printf '%s\n%s\n' "${engines}" "${agents}" >> "${run_dir}/usage-during-run.txt"
+    sleep 15
+  done
+) &
+sampler_pid=$!
+
 # Results collection happens AFTER the load completes: the k6 container holds
-# its pod alive for COLLECT_GRACE_SECONDS after k6 exits (see job.yaml), so
-# the complete, flushed k6.json can be copied once per pod — no mid-run
-# snapshot race, no datapoint loss. The pod shows Succeeded only after the
-# grace window ends; we detect "k6 done" via the job's per-pod logs instead
-# of the pod phase, copying each agent's results as soon as its summary
-# appears in the log stream.
+# its pod alive for COLLECT_GRACE_SECONDS after k6 exits (see job.yaml), and
+# writes two sentinel files on exit — the NDJSON stream and the structured
+# --summary-export JSON are complete and flushed when /out/k6-exit-code
+# exists. The collector copies per-agent artifacts when the sentinel appears;
+# no log grepping, no mid-run snapshot race.
 echo "Waiting for load to finish (${agent_count} agents)..."
-declare -A collected
+collected="$(mktemp)"
+collection_incomplete=0
 deadline=$((SECONDS + 1200))
 while [[ ${SECONDS} -lt ${deadline} ]]; do
   all_done=1
   for i in $(seq 0 $((agent_count - 1))); do
-    [[ "${collected[$i]:-}" == "yes" ]] && continue
+    grep -qx "${i}" "${collected}" 2>/dev/null && continue
     pod="$(kubectl -n "${NAMESPACE}" get pods -l "job-name=${job_name}" \
       -o jsonpath="{range .items[?(@.metadata.annotations['batch\.kubernetes\.io/job-completion-index']=='${i}')]}{.metadata.name}{end}" 2>/dev/null)"
     if [[ -z "${pod}" ]]; then
       all_done=0
       continue
     fi
-    # The k6 summary block is only printed once the run finished; the final
-    # progress line shows 000/NNN VUs and 100% scenario completion.
-    if kubectl -n "${NAMESPACE}" logs "${pod}" -c k6 --request-timeout=10s 2>/dev/null \
-        | grep -q "checks_succeeded\|checks_failed"; then
-      kubectl -n "${NAMESPACE}" cp "${pod}:/out/k6.json" \
-        "${run_dir}/agent-${i}-metrics.json" -c k6 >/dev/null 2>&1 \
-        && collected[$i]=yes || all_done=0
+    if kubectl -n "${NAMESPACE}" exec "${pod}" -c k6 -- sh -c 'test -f /out/k6-exit-code' 2>/dev/null; then
+      ok=1
+      kubectl -n "${NAMESPACE}" cp "${pod}:/out/k6.json" "${run_dir}/agent-${i}-metrics.json" -c k6 >/dev/null 2>&1 || ok=0
+      kubectl -n "${NAMESPACE}" cp "${pod}:/out/summary.json" "${run_dir}/agent-${i}-summary.json" -c k6 >/dev/null 2>&1 || ok=0
+      kubectl -n "${NAMESPACE}" cp "${pod}:/out/k6-exit-code" "${run_dir}/agent-${i}-exit-code" -c k6 >/dev/null 2>&1 || ok=0
+      kubectl -n "${NAMESPACE}" logs "${pod}" -c k6 > "${run_dir}/agent-${i}.log" 2>/dev/null || true
+      if [[ "${ok}" -eq 1 ]]; then
+        echo "${i}" >> "${collected}"
+      else
+        all_done=0
+      fi
     else
       all_done=0
     fi
@@ -96,32 +114,41 @@ while [[ ${SECONDS} -lt ${deadline} ]]; do
   [[ "${all_done}" -eq 1 ]] && break
   sleep 5
 done
-[[ "${collected[${agent_count}-1]:-}" == "yes" ]] || {
-  echo "WARNING: some agent result files were not collected (pod logs below)." >&2
-}
+for i in $(seq 0 $((agent_count - 1))); do
+  grep -qx "${i}" "${collected}" 2>/dev/null || {
+    echo "WARNING: agent ${i} results were not collected." >&2
+    collection_incomplete=1
+  }
+done
+# env.json gains the collector's own flag + the per-agent exit codes verbatim.
+python3 - "${run_dir}/env.json" "${run_dir}" "${agent_count}" "${collection_incomplete}" <<'PYEOF2'
+import json, sys
+from pathlib import Path
+env_path, run_dir, count, incomplete = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == '1'
+env = json.loads(env_path.read_text())
+codes = {}
+for i in range(count):
+    p = run_dir / f'agent-{i}-exit-code'
+    if p.exists():
+        try:
+            codes[f'agent-{i}'] = int(p.read_text().strip())
+        except ValueError:
+            codes[f'agent-{i}'] = None
+    else:
+        codes[f'agent-{i}'] = None
+env['agent_exit_codes'] = codes
+env['collection_incomplete'] = incomplete
+env_path.write_text(json.dumps(env, indent=2))
+PYEOF2
+rm -f "${collected}"
 
-kubectl -n "${NAMESPACE}" logs -f "job/${job_name}" || true
+kill "${sampler_pid}" 2>/dev/null || true
 
 # Wait for the Job to reach a terminal condition (succeeded check races the
 # Job controller otherwise).
 kubectl -n "${NAMESPACE}" wait --for=condition=complete "job/${job_name}" --timeout=2m 2>/dev/null \
   || kubectl -n "${NAMESPACE}" wait --for=condition=failed "job/${job_name}" --timeout=5s 2>/dev/null || true
 
-succeeded="$(kubectl -n "${NAMESPACE}" get "job/${job_name}" -o jsonpath='{.status.succeeded}' 2>/dev/null || echo 0)"
-if [[ "${succeeded}" != "${agent_count}" ]]; then
-  echo "k6 Job failed (usually because a request check or threshold failed)." >&2
-  kubectl -n "${NAMESPACE}" get "job/${job_name}" -o wide >&2
-  exit 1
-fi
-
-# Capture every agent's end-of-run summary before the TTL deletes the pods.
-echo "Capturing per-agent results to ${run_dir}..."
-for i in $(seq 0 $((agent_count - 1))); do
-  pod="$(kubectl -n "${NAMESPACE}" get pods -o jsonpath="{range .items[?(@.metadata.annotations['batch\.kubernetes\.io/job-completion-index']=='${i}')]}{.metadata.name}{end}" 2>/dev/null)"
-  if [[ -n "${pod}" ]]; then
-    kubectl -n "${NAMESPACE}" logs "${pod}" -c k6 > "${run_dir}/agent-${i}.log" 2>/dev/null || true
-  fi
-done
 kubectl -n "${NAMESPACE}" get "job/${job_name}" -o wide > "${run_dir}/job.txt" 2>&1 || true
 echo "Results saved: ${run_dir}/"
-echo "Generate the dashboard with: make report RUN=${run_id}"
+echo "Generate the dashboard with: python3 scripts/generate-report.py ${run_id}"

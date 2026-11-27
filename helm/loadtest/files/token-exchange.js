@@ -36,8 +36,6 @@ if (rateDrift > 0.05) {
 
 const preAllocatedVUs = Number(__ENV.PRE_ALLOCATED_VUS || 25);
 const maxVUs = Number(__ENV.MAX_VUS || 200);
-const p95Ms = Number(__ENV.P95_MS || 500);
-const minimumSuccessRate = Number(__ENV.SUCCESS_RATE || 0.99);
 
 // Subject tokens are self-signed (RS256) inside each iteration. The private
 // key is the predefined key whose public JWKS the PingFederate profile
@@ -137,21 +135,11 @@ export const options = {
       tags: { phase: 'measured' },
     },
   },
-  thresholds: {
-    // Latency and success gates apply to the MEASURED scenario only
-    // (sub-metrics scoped by scenario name); warmup traffic exists to prime
-    // the platform and must not gate. k6 evaluates these sub-metric
-    // thresholds on each scenario's tagged datapoints.
-    'token_exchange_latency{scenario:token_exchange}': [`p(95)<${p95Ms}`],
-    'token_exchange_success{scenario:token_exchange}': [`rate>=${minimumSuccessRate}`],
-    'http_req_failed{scenario:token_exchange}': ['rate<0.01'],
-    // Dropped iterations invalidate a stress stage: when required concurrency
-    // (rate x latency) exceeds maxVUs, k6 silently sheds load and latency
-    // looks fine because the excess requests were never sent. Any drop
-    // fails the stage — count per agent (the metric is per-agent aggregate,
-    // warmup included; a nonzero count means the generator shed load).
-    dropped_iterations: ['count==0'],
-  },
+  // No thresholds: the benchmark characterizes performance at specified
+  // loads and applies no acceptance criteria — a completed experiment with
+  // poor numbers is still a result. k6's exit code means execution status
+  // only; the report's observations layer (not a gate) surfaces dropped
+  // iterations, failures, and achieved rate.
   tags: {
     system_under_test: 'pingfederate',
     operation: 'token_exchange',

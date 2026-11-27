@@ -35,8 +35,13 @@ spec:
           args:
             - |
               set +e
-              k6 run --out json=/out/k6.json /scripts/token-exchange.js
+              k6 run --out json=/out/k6.json --summary-export=/out/summary.json /scripts/token-exchange.js
               k6_exit=$?
+              # Sentinel files the collector reads: the exit code is the
+              # execution record (never a performance verdict), and its
+              # presence - not a log grep - is how the collector knows k6
+              # finished and the artifacts are complete and flushed.
+              echo "${k6_exit}" > /out/k6-exit-code
               echo "k6 exited with code ${k6_exit}; holding pod for result collection"
               sleep "${COLLECT_GRACE_SECONDS:-120}"
               exit ${k6_exit}

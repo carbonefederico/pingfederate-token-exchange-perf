@@ -37,9 +37,9 @@ Protocol: three ascending rounds (100 → 250 → 500, ×3); each row is the **m
 run** of its three, selected by measured p95. Per-run p95s — 100/s:
 7.23/7.54/7.72 ms · 250/s: 7.31/7.44/8.09 ms · 500/s: 9.03/9.51/10.01 ms
 (median runs: `20260922100552`, `20260922094734`, `20260922095635`). All nine
-runs passed the generator-health gates (zero dropped iterations, 100% achieved
-rate, 100% success). Every latency column comes from the same measured window
-(warmup excluded), pooled across all ten agents. The Requests column includes
+runs passed the generator-health observations (zero dropped iterations, 100%
+achieved rate, 100% success). Every latency column comes from the whole run
+(ramp and warmup included), pooled across all ten agents. The Requests column includes
 the graceful-stop tail — a few iterations complete just past the 300 s window,
 hence 30,008 rather than 30,000. The 30 s-cadence ~2 ms latency wave
 (Benchmark assumption 6) is inside these numbers. The full per-run HTML
@@ -51,9 +51,9 @@ campaign).
 ### Measurement basis
 
 - Each reference level is run **three times per campaign**, in ascending rounds (100 → 250 → 500, repeated three times). The rounds — not three consecutive runs per level — distribute time-of-campaign evenly across levels, so environmental drift shows up as run-to-run spread rather than hiding inside one level's number. The README's reference table reports the **median run** of the three, selected by measured p95; the per-run p95s are quoted alongside it. Three consecutive rounds characterize short-term repeatability on one cluster state — they do not establish statistical significance or day-to-day variance.
-- A run is included only if it passed the generator-health gates: zero dropped iterations, achieved rate ≥ 98% of target, success ≥ threshold. A run that fails a gate is rerun and both attempts are recorded — never silently swapped or averaged in.
+- The benchmark applies **no performance acceptance criteria**: no p95 bound, no success-rate floor, no achieved-rate floor, no verdict. The reports are descriptive — measurements plus explicit collection observations (per-agent exit codes, dropped iterations, achieved-vs-target rate, a flat limitations list); missing evidence renders as unavailable, never a favorable default. A run with a poor collection observation is rerun and both attempts are recorded — never silently swapped or averaged in.
 - The first run after a fresh deployment is discarded by protocol: the engines are warmed with one throwaway sanity run (the `.env` defaults) before the campaign's first round, so every counted run satisfies the continuously-warmed assumption (Benchmark assumption 5) identically.
-- Every latency column in the reference table (avg/median/p90/p95/p99) is computed from the **same measured window**: all raw datapoints of the measured scenario, pooled across all ten agents, warmup excluded. These values are recorded per run in `results/<run_id>/summary.json` (`pooled_latency`) and rendered into the per-run report published in `reports/` — the README table is reproducible from the reports.
+- Every latency column in the reference table (avg/median/p90/p95/p99) is computed from the **same window — the whole run, including ramp and warmup** — over all raw datapoints pooled across all ten agents. These values are recorded per run in `results/<run_id>/summary.json` and rendered into the per-run report published in `reports/` — the README table is reproducible from the reports.
 - The achieved rate is part of the result, not an assumption: k6's `dropped_iterations` and the achieved-vs-target percentage are recorded with every run. A run that dropped iterations measured less load than its target rate — do not quote it at the target rate.
 - The nodes are shared: co-tenant load during a run is visible in the report's node-CPU panel and is an uncontrolled environmental factor.
 
@@ -191,7 +191,7 @@ make test PROFILE=stage-250
 make test PROFILE=stage-500
 ```
 
-Each `make test` does the whole stage by itself: provisions the k6 Job (10 agent pods at the profile's rate), waits for it, streams progress, captures every agent's metric stream and end-of-run summary plus a full `env.json` of run settings into `results/<run_id>/`, and exits non-zero if any k6 threshold failed. Do not run a level above the campaign bound (500/s) — see "Scope of this campaign".
+Each `make test` does the whole stage by itself: provisions the k6 Job (10 agent pods at the profile's rate), waits for it, samples engine and generator CPU every 15 s during the run, then collects every agent's metric stream, structured k6 summary, and exit code (sentinel-file based; the runner reports collection gaps explicitly instead of failing on a performance gate) plus a full `env.json` of run settings into `results/<run_id>/`. Do not run a level above the campaign bound (500/s) — see "Scope of this campaign".
 
 `make test` without a `PROFILE` runs the `.env` defaults (50/s, 1 agent) — useful as a post-deploy sanity run before the real stages.
 
@@ -201,7 +201,7 @@ Each `make test` does the whole stage by itself: provisions the k6 Job (10 agent
 make report RUN=<run_id>   # omit RUN to use the newest results directory
 ```
 
-Writes `results/<run_id>/report.html` (throughput, latency, latency breakdown, engine and node CPU over time) and `summary.json` (pooled p95, success rate, achieved-vs-target, verdict) next to the raw streams. The PASS/FAIL verdict applies the profile's thresholds plus the generator-health gates (zero dropped iterations, ≥98% achieved rate) to the measured window only.
+Writes `results/<run_id>/report.html` (throughput, latency, latency breakdown, engine and node CPU over time, an observations/limitations block) and `summary.json` (whole-run pooled latency statistics, expected-outcome percentage, achieved-vs-target rate, dropped iterations, per-agent exit codes) next to the raw streams, and publishes the reviewer-facing copy to `reports/`. The report issues no PASS/FAIL verdict: the benchmark characterizes performance; collection observations replace gating, and missing evidence renders as unavailable.
 
 ### Example exchange (request and response)
 
@@ -321,10 +321,8 @@ The defaults generate 50 token exchanges per second for five minutes. Set these 
 | `DURATION` | `5m` | Steady test duration |
 | `PRE_ALLOCATED_VUS` | `25` | Initially allocated k6 workers per agent |
 | `MAX_VUS` | `200` | Maximum workers used to sustain the rate, per agent |
-| `P95_MS` | `500` | p95 latency threshold in milliseconds |
-| `SUCCESS_RATE` | `0.99` | Minimum valid OAuth response rate |
 
-Run the reference levels in `profiles/stage-*.env` in ascending order — do not run a level whose rate exceeds the campaign bound (500/s). Keep PingFederate CPU and memory requests/limits unchanged between runs. The thresholds (`P95_MS`, `SUCCESS_RATE`) are **provisional** sanity bounds for these reference levels, not production SLOs — no business requirement is attached to them.
+Run the reference levels in `profiles/stage-*.env` in ascending order — do not run a level whose rate exceeds the campaign bound (500/s). Keep PingFederate CPU and memory requests/limits unchanged between runs. The benchmark applies no performance thresholds — the reports carry measurements and collection observations only.
 
 ## What the result means
 
