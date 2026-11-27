@@ -28,9 +28,9 @@ The bound is a design decision, not an omission: the cluster is shared with work
 
 | Stage | Target rate | Requests | avg | median | p90 | p95 | p99 |
 |---|---|---:|---:|---:|---:|---:|---:|
-| 100/s | 100.0% achieved | 30,008 | 5.42 ms | 5.06 ms | 6.91 ms | 7.54 ms | 9.72 ms |
-| 250/s | 100.0% achieved | 75,007 | 5.23 ms | 4.77 ms | 6.63 ms | 7.44 ms | 10.80 ms |
-| 500/s | 100.0% achieved | 150,008 | 5.88 ms | 5.33 ms | 7.70 ms | 9.51 ms | 15.31 ms |
+| 100/s | 100.0% achieved | 33,015 | 5.42 ms | 5.06 ms | 6.90 ms | 7.53 ms | 9.72 ms |
+| 250/s | 100.0% achieved | 82,515 | 5.24 ms | 4.78 ms | 6.64 ms | 7.46 ms | 10.78 ms |
+| 500/s | 100.0% achieved | 165,015 | 5.88 ms | 5.33 ms | 7.71 ms | 9.55 ms | 15.41 ms |
 
 
 Protocol: three ascending rounds (100 → 250 → 500, ×3); each row is the **median
@@ -41,7 +41,8 @@ runs passed the generator-health observations (zero dropped iterations, 100%
 achieved rate, 100% success). Every latency column comes from the whole run
 (ramp and warmup included), pooled across all ten agents. The Requests column includes
 the graceful-stop tail — a few iterations complete just past the 300 s window,
-hence 30,008 rather than 30,000. The 30 s-cadence ~2 ms latency wave
+hence 33,015 rather than 33,000 (the Requests column counts the whole run:
+measured window + warmup + tail). The 30 s-cadence ~2 ms latency wave
 (Benchmark assumption 6) is inside these numbers. The full per-run HTML
 reports are published in `reports/` — throughput, latency, latency-breakdown,
 engine and node CPU over time, per-agent details. Latency grows monotonically
