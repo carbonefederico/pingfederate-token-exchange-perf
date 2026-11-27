@@ -34,7 +34,21 @@ The bound is a design decision, not an omission: the cluster is shared with work
 
 
 Protocol: three ascending rounds (100 → 250 → 500, ×3); each row is the **median
-run** of its three, selected by measured p95. Per-run p95s — 100/s:
+run** of its three, selected by measured p95.
+
+> **Note — window change after publication.** This campaign's reports were
+> originally generated with a measured-window tool (warmup excluded) and a
+> PASS/FAIL verdict layer; the reporting pipeline has since been rewritten
+> (whole-run window pooling ramp, warmup, and measured; observations instead
+> of verdicts, following the same fixes as the sibling PingAuthorize sideband
+> benchmark). The table below is recomputed from the preserved raw streams
+> under the whole-run definition. The published blog describes this campaign
+> with the original measured-window figures; those numbers remain correct
+> for the window they describe — the two windows differ by the warmup share
+> (~10% of requests) and by hundredths of a millisecond in latency — and the
+> blog is left as published.
+
+Per-run p95s — 100/s:
 7.23/7.54/7.72 ms · 250/s: 7.31/7.44/8.09 ms · 500/s: 9.03/9.51/10.01 ms
 (median runs: `20260922100552`, `20260922094734`, `20260922095635`). All nine
 runs passed the generator-health observations (zero dropped iterations, 100%
